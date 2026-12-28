@@ -131,6 +131,88 @@ function createLocalStorage() {
 }
 
 // ---------------------------------------------------------------------------
+// Minimal IndexedDB (only what the large-media background path uses)
+// ---------------------------------------------------------------------------
+function createIndexedDB() {
+	const dbs = new Map(); // dbName -> Map(storeName -> Map(key, value))
+
+	function ensureDb(name) {
+		let stores = dbs.get(name);
+		const created = !stores;
+		if (!stores) {
+			stores = new Map();
+			dbs.set(name, stores);
+		}
+		return { stores, created };
+	}
+
+	return {
+		open(name) {
+			const request = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null, error: null };
+			setTimeout(() => {
+				const { stores, created } = ensureDb(name);
+				const db = {
+					objectStoreNames: { contains(store) { return stores.has(store); } },
+					createObjectStore(store) {
+						if (!stores.has(store)) stores.set(store, new Map());
+					},
+					transaction(storeName) {
+						const map = stores.get(storeName);
+						const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+						const completeLater = () => setTimeout(() => { if (typeof tx.oncomplete === "function") tx.oncomplete(); }, 0);
+						const run = (req, operation) => {
+							setTimeout(() => {
+								try {
+									operation();
+									if (typeof req.onsuccess === "function") req.onsuccess();
+									completeLater();
+								} catch (error) {
+									req.error = error;
+									tx.error = error;
+									if (typeof req.onerror === "function") req.onerror();
+									if (typeof tx.onerror === "function") tx.onerror();
+								}
+							}, 0);
+							return req;
+						};
+						tx.objectStore = () => ({
+							put(value, key) {
+								const req = { result: undefined, onsuccess: null, onerror: null, error: null };
+								return run(req, () => { map.set(key, value); });
+							},
+							get(key) {
+								const req = { result: undefined, onsuccess: null, onerror: null, error: null };
+								return run(req, () => { req.result = map.get(key); });
+							},
+							delete(key) {
+								const req = { result: undefined, onsuccess: null, onerror: null, error: null };
+								return run(req, () => { map.delete(key); });
+							}
+						});
+						return tx;
+					},
+					close() {}
+				};
+				request.result = db;
+				if (created && typeof request.onupgradeneeded === "function") request.onupgradeneeded();
+				if (typeof request.onsuccess === "function") request.onsuccess();
+			}, 0);
+			return request;
+		},
+		peek(dbName, storeName, key) {
+			const stores = dbs.get(dbName);
+			const map = stores && stores.get(storeName);
+			return map ? map.get(key) : undefined;
+		},
+		seed(dbName, storeName, key, value) {
+			const { stores } = ensureDb(dbName);
+			if (!stores.has(storeName)) stores.set(storeName, new Map());
+			stores.get(storeName).set(key, value);
+		}
+	};
+}
+
+// ---------------------------------------------------------------------------
 // stub react + jsx runtime
 // ---------------------------------------------------------------------------
 function createStubReact() {
@@ -161,6 +243,7 @@ function createStubReact() {
 // ---------------------------------------------------------------------------
 const document_ = createDocument();
 const localStorage_ = createLocalStorage();
+const indexedDB_ = createIndexedDB();
 
 /** Pixel buffer handed back by the stubbed canvas getImageData(). */
 const canvasPixels = new Uint8ClampedArray(32 * 32 * 4);
@@ -192,6 +275,7 @@ const window_ = {
 globalThis.window = window_;
 globalThis.document = document_;
 globalThis.localStorage = localStorage_;
+globalThis.indexedDB = indexedDB_;
 globalThis.MutationObserver = class {
 	constructor(cb) { this.cb = cb; }
 	observe() {}
@@ -316,6 +400,13 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 // macrotask turns are needed: the first runs the rAF callback (which calls
 // apply()), the second guarantees any effects apply() queued have settled.
 const settle = async () => { await tick(); await tick(); };
+const waitFor = async (predicate, message) => {
+	for (let i = 0; i < 60; i += 1) {
+		if (predicate()) return;
+		await tick();
+	}
+	assert(false, message);
+};
 
 assert(registry.id === "@jamesjiang8280/dsh-client-custom-skin", "bundle id");
 assert(localeNamespaces.some((x) => x.ns === "custom-skin"), "locale registered");
@@ -648,6 +739,45 @@ assert(scope.getSnapshot().sidebar === 15, "reset sidebar");
 assert(scope.getSnapshot().image === "data:image/png;base64,CCCC", "reset keeps image");
 assert(scope.getSnapshot().sidebarColor === null, "reset clears sidebar color");
 assert(localStorage_._map.get("dsh-custom-skin:sidebar-color") === "", "reset persists the cleared sidebar color");
+
+// --- video backgrounds: 10 MiB limit and IndexedDB for large local media ----
+const { readVideoFile, createPreferenceStore, shouldStoreMediaInDb } = exports_.__test;
+assert(shouldStoreMediaInDb("data:video/mp4;base64,AAAA") === true, "local video data URL goes to IndexedDB");
+assert(shouldStoreMediaInDb("data:image/png;base64,AAAA") === false, "small image stays in localStorage");
+assert(shouldStoreMediaInDb("https://example.test/bg.mp4") === false, "remote URL is not stored in IndexedDB");
+const tooBig = await readVideoFile({ type: "video/mp4", size: 10 * 1024 * 1024 + 1 }).then(() => null, (error) => error.message);
+assert(tooBig === "VIDEO_TOO_LARGE", "video above 10 MiB is rejected, got " + tooBig);
+const atLimit = await readVideoFile({ type: "video/mp4", size: 10 * 1024 * 1024 }).then((value) => value, () => null);
+assert(typeof atLimit === "string", "video at the 10 MiB limit is accepted");
+
+// A local video data URL is represented by a marker in localStorage and the
+// real data lives in IndexedDB.
+const videoData = "data:video/mp4;base64," + "A".repeat(128);
+scope.setImage(videoData, "video");
+await settle();
+const videoMarker = localStorage_._map.get("dsh-custom-skin:image");
+assert(typeof videoMarker === "string" && videoMarker.startsWith("idb:background:"), "video is stored behind an IndexedDB marker, got " + videoMarker);
+assert(!videoMarker.includes("base64"), "the marker is short, not the data URL");
+assert(localStorage_._map.get("dsh-custom-skin:image-kind") === "video", "kind stays video");
+await waitFor(() => indexedDB_.peek("dsh-custom-skin-media", "background", "media") === videoData, "video data written to IndexedDB");
+assert(scope.getSnapshot().image === videoData, "in-memory snapshot keeps the video data URL");
+
+// Clearing removes the marker and the IndexedDB record.
+scope.clearImage();
+await settle();
+assert(!localStorage_._map.has("dsh-custom-skin:image"), "marker removed on clear");
+await waitFor(() => indexedDB_.peek("dsh-custom-skin-media", "background", "media") === undefined, "clearing removes the IndexedDB record");
+
+// Simulate a page reload: localStorage holds a marker written by an earlier
+// session and a fresh store hydrates the data URL asynchronously.
+const hydratedValue = "data:video/mp4;base64," + "B".repeat(128);
+localStorage_.setItem("dsh-custom-skin:image", "idb:background:reload-test");
+localStorage_.setItem("dsh-custom-skin:image-kind", "video");
+indexedDB_.seed("dsh-custom-skin-media", "background", "media", hydratedValue);
+const freshScope = createPreferenceStore();
+await waitFor(() => freshScope.getSnapshot().image === hydratedValue, "a fresh store hydrates the video from IndexedDB");
+assert(freshScope.getSnapshot().kind === "video", "hydrated background keeps kind video");
+freshScope.dispose();
 
 // --- dispose every effect without throwing ----------------------------------
 for (const { dispose } of effects) {

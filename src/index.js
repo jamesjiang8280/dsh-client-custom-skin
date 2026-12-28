@@ -19,8 +19,8 @@ export const SETTINGS_NAMESPACE = 'custom-skin'
 const PRESET_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'Preset')
 /** Fixed number of preset slots. */
 export const PRESET_SLOTS = 4
-/** Cap for a preset-save request body (a 4.5 MB video background is ~6 MB base64). */
-const PRESET_BODY_CAP = 16 * 1024 * 1024
+/** Cap for a preset-save request body (a 10 MB video background is ~14 MB base64). */
+const PRESET_BODY_CAP = 32 * 1024 * 1024
 /** Largest single preference value accepted (keeps stray blobs out of the JSON). */
 const PREF_VALUE_CAP = 256 * 1024
 /** Longest preset label. */

@@ -1,6 +1,6 @@
 {
   "name": "@jamesjiang8280/dsh-client-custom-skin",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "自定义皮肤：为 DSH Web 设置自定义背景（图片/GIF/MP4），并调节对比度/亮度/模糊/可读性遮罩；支持 4 槽位皮肤预设的保存与应用。",
   "type": "module",
   "main": "./src/index.js",
