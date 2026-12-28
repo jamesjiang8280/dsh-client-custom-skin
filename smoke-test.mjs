@@ -312,6 +312,10 @@ exports_.apply(ctx);
 // ---------------------------------------------------------------------------
 const assert = (cond, msg) => { if (!cond) throw new Error("ASSERT: " + msg); };
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+// Drains the requestAnimationFrame stub AND the apply() it schedules. Two
+// macrotask turns are needed: the first runs the rAF callback (which calls
+// apply()), the second guarantees any effects apply() queued have settled.
+const settle = async () => { await tick(); await tick(); };
 
 assert(registry.id === "@jamesjiang8280/dsh-client-custom-skin", "bundle id");
 assert(localeNamespaces.some((x) => x.ns === "custom-skin"), "locale registered");
@@ -347,38 +351,52 @@ assert(scope.getSnapshot().detectedTone === null, "no tone before an image");
 assert(!document_.body.hasAttribute("data-cs-skin"), "no skin attribute before image");
 
 // --- set an image: backdrop appears ------------------------------------------
+// apply() is coalesced onto requestAnimationFrame (one apply per frame at
+// most), so the DOM is only guaranteed after the scheduled frame has run.
 scope.setImage("data:image/png;base64,AAAA", "file");
 scope.setContrast(140);
 scope.setWash(55);
+await settle();
 
 assert(document_.body.hasAttribute("data-cs-skin"), "skin attribute after image");
 const root = document_.body.children.find((n) => n.className === "cs-root");
 assert(root !== undefined, "backdrop root created");
 assert(document_.body.style.props.get("--cs-contrast") === "1.4", "contrast var, got " + document_.body.style.props.get("--cs-contrast"));
 assert(document_.body.style.props.get("--cs-wash").includes("0.55"), "wash var, got " + document_.body.style.props.get("--cs-wash"));
-const imageEl = root.children.find((n) => n.className === "cs-image");
-assert(imageEl !== undefined, "image layer created");
-assert(typeof imageEl.style.backgroundImage === "string" && imageEl.style.backgroundImage.includes("data:image/png"), "image background set");
+// Layered backdrop: blur wrapper -> media <img>, plus the veil sibling.
+const blurEl = root.children.find((n) => n.className === "cs-blur");
+assert(blurEl !== undefined, "blur wrapper created");
+const mediaEl = blurEl.children.find((n) => n.className === "cs-media");
+assert(mediaEl !== undefined, "media layer created");
+assert(mediaEl.tag === "img", "media is a real <img> (async decode), got " + mediaEl.tag);
+assert(typeof mediaEl.src === "string" && mediaEl.src.includes("data:image/png"), "image src set");
+assert(root.children.some((n) => n.className === "cs-wash"), "veil layer created");
 
 // --- sidebar transparency maps to the complement of the fill alpha -----------
 scope.setSidebar(0);
+await settle();
 let sidebar = document_.body.style.props.get("--cs-sidebar");
 assert(/\/ 1\)$/.test(sidebar), "sidebar 0% must be fully opaque, got " + sidebar);
 scope.setSidebar(100);
+await settle();
 sidebar = document_.body.style.props.get("--cs-sidebar");
 assert(/\/ 0\)$/.test(sidebar), "sidebar 100% must be fully transparent, got " + sidebar);
 scope.setSidebar(40);
+await settle();
 sidebar = document_.body.style.props.get("--cs-sidebar");
 assert(sidebar.includes("0.6"), "sidebar 40% -> alpha 0.6, got " + sidebar);
 const sideBefore = document_.body.style.props.get("--cs-sidebar");
 scope.setSurface(95);
+await settle();
 assert(document_.body.style.props.get("--cs-sidebar") === sideBefore, "surface must not move sidebar");
 
 // --- automatic appearance: a bright image drives `light` ---------------------
+// Analysis runs once per image URL, so switch to a fresh URL to force it.
 fillPixels(255, 255, 255);
 themePreference = "dark";             // start on the "wrong" side
 themeCalls.length = 0;
-await tick();
+scope.setImage("data:image/png;base64,AAAA-bright", "file");
+await settle();
 assert(scope.getSnapshot().detectedTone === "light", "bright image detected as light, got " + scope.getSnapshot().detectedTone);
 assert(themeCalls.includes("light"), "Appearance driven to light, got " + JSON.stringify(themeCalls));
 
@@ -387,18 +405,18 @@ fillPixels(12, 14, 20);
 themePreference = "light";
 themeCalls.length = 0;
 scope.setImage("data:image/png;base64,BBBB", "file");
-await tick();
+await settle();
 assert(scope.getSnapshot().detectedTone === "dark", "dark image detected as dark, got " + scope.getSnapshot().detectedTone);
 assert(themeCalls.includes("dark"), "Appearance driven to dark, got " + JSON.stringify(themeCalls));
 
 // --- turning auto-appearance off stops detection and clears the readout ------
 scope.setAutoTheme(false);
-await tick();
+await settle();
 assert(scope.getSnapshot().detectedTone === null, "tone readout cleared when auto is off");
 themeCalls.length = 0;
 fillPixels(255, 255, 255);
 scope.setImage("data:image/png;base64,CCCC", "file");
-await tick();
+await settle();
 assert(scope.getSnapshot().detectedTone === null, "no detection while auto is off");
 assert(themeCalls.length === 0, "Appearance untouched while auto is off");
 assert(localStorage_._map.get("dsh-custom-skin:auto-theme") === "0", "autoTheme persisted off");
@@ -408,10 +426,21 @@ scope.setAutoTheme(true);
 assert(scope.getSnapshot().sidebarColor === "", "no sidebar color by default");
 assert(document_.body.style.props.get("--cs-sidebar-fill") === undefined, "no sidebar fill var by default");
 
+// Pinned transparency so the alpha arithmetic is unambiguous: the published
+// color alpha is colorAlpha × (1 − sidebar/100), i.e. the transparency slider
+// also scales the picked color (0% transparency = the color's own opacity).
+scope.setSidebar(0);
 scope.setSidebarColor("#3366ff");
 scope.setSidebarColorAlpha(40);
+await settle();
 let fill = document_.body.style.props.get("--cs-sidebar-fill");
 assert(fill === "rgb(51 102 255 / 0.4)", "sidebar fill honors color + alpha, got " + fill);
+// Transparency scales the picked color's alpha too (40% -> 0.4 × 0.6).
+scope.setSidebar(40);
+await settle();
+assert(document_.body.style.props.get("--cs-sidebar-fill") === "rgb(51 102 255 / 0.24)", "transparency scales the color alpha, got " + document_.body.style.props.get("--cs-sidebar-fill"));
+scope.setSidebar(0);
+await settle();
 
 // No dialog fill is ever published: dialogs (incl. installation / settings
 // modals) must stay the solid theme color, so the opacity slider exists only
@@ -420,18 +449,22 @@ assert(document_.body.style.props.get("--cs-dialog-fill") === undefined, "no dia
 
 // 3-digit hex expansion and alpha clamping.
 scope.setSidebarColor("#0af");
+await settle();
 assert(document_.body.style.props.get("--cs-sidebar-fill") === "rgb(0 170 255 / 0.4)", "3-digit hex expands, got " + document_.body.style.props.get("--cs-sidebar-fill"));
 scope.setSidebarColorAlpha(500);
 assert(scope.getSnapshot().sidebarColorAlpha === 100, "alpha clamps to 100");
 
 // Clearing the sidebar color hands it back to the theme.
 scope.setSidebarColor(null);
+await settle();
 assert(document_.body.style.props.get("--cs-sidebar-fill") === undefined, "sidebar fill var removed when auto");
 
 // Invalid hex is ignored rather than emitting a broken value.
 scope.setSidebarColor("not-a-color");
+await settle();
 assert(document_.body.style.props.get("--cs-sidebar-fill") === undefined, "invalid hex yields no sidebar fill");
 scope.setSidebarColor("#3366ff");
+await settle();
 
 // Sidebar fill persists, no dialog keys exist.
 assert(localStorage_._map.get("dsh-custom-skin:sidebar-color") === "#3366ff", "sidebar color persisted");
@@ -475,9 +508,51 @@ for (const nope of ["dialogColor", "dialogMatchSidebar", "对话框底色", "与
 
 // --- disable / re-enable -----------------------------------------------------
 scope.setEnabled(false);
+await settle();
 assert(!document_.body.hasAttribute("data-cs-skin"), "skin attribute removed on disable");
 scope.setEnabled(true);
+await settle();
 assert(document_.body.hasAttribute("data-cs-skin"), "skin attribute back on enable");
+
+// --- deferred persistence: a drag writes storage once, on release ------------
+// Regression guard for the flicker fix: while a slider is being dragged the
+// snapshot must move (so the preview tracks the pointer) but localStorage must
+// NOT be written on every tick; the accumulated value lands on flush().
+assert(typeof scope.beginPreview === "function" && typeof scope.flush === "function", "scope exposes beginPreview/flush");
+scope.setContrast(130);
+localStorage_._map.delete("dsh-custom-skin:contrast");
+scope.beginPreview();
+scope.setContrast(150);
+scope.setContrast(160);
+scope.setContrast(170);
+// Snapshot advanced on every tick (the presenter reads it on the next frame)...
+assert(scope.getSnapshot().contrast === 170, "preview updates the snapshot live");
+// ...but nothing reached storage yet.
+assert(!localStorage_._map.has("dsh-custom-skin:contrast"), "no storage write during a drag");
+// A second beginPreview while one is active must not discard the pending write.
+scope.beginPreview();
+scope.setContrast(180);
+scope.flush();
+assert(localStorage_._map.get("dsh-custom-skin:contrast") === "180", "flush persists the final value only");
+// Outside preview mode writes are immediate again (toggles, pickers, reset).
+scope.setContrast(140);
+assert(localStorage_._map.get("dsh-custom-skin:contrast") === "140", "immediate write outside preview mode");
+// flush() with nothing pending is a harmless no-op.
+scope.flush();
+assert(localStorage_._map.get("dsh-custom-skin:contrast") === "140", "empty flush is a no-op");
+
+// --- rAF coalescing: a burst of changes yields one DOM update ---------------
+// Reset the counter the harness uses to observe apply() runs.
+document_.body._attrWrites = 0;
+const origSetAttribute = document_.body.setAttribute.bind(document_.body);
+document_.body.setAttribute = function (k, v) { if (k === "data-cs-skin") document_.body._attrWrites++; return origSetAttribute(k, v); };
+scope.setWash(20); scope.setWash(30); scope.setWash(40); scope.setWash(50);
+// Nothing has been applied yet: the frame has not run.
+assert(document_.body.style.props.get("--cs-wash").includes("0.55"), "burst is not applied synchronously");
+await settle();
+assert(document_.body.style.props.get("--cs-wash").includes("0.5"), "burst lands the latest value, got " + document_.body.style.props.get("--cs-wash"));
+assert(document_.body._attrWrites <= 1, "burst coalesced into a single apply, got " + document_.body._attrWrites);
+document_.body.setAttribute = origSetAttribute;
 
 // --- persistence round-trip --------------------------------------------------
 assert(localStorage_._map.get("dsh-custom-skin:image") === "data:image/png;base64,CCCC", "image persisted");
@@ -491,7 +566,6 @@ assert(scope.getSnapshot().image === "data:image/png;base64,CCCC", "reset keeps 
 assert(scope.getSnapshot().sidebarColor === null, "reset clears sidebar color");
 assert(localStorage_._map.get("dsh-custom-skin:sidebar-color") === "", "reset persists the cleared sidebar color");
 
-// --- dispose every effect without throwing ----------------------------------
 // --- dispose every effect without throwing ----------------------------------
 for (const { dispose } of effects) {
 	if (typeof dispose === "function") dispose();
