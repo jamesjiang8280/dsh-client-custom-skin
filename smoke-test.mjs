@@ -299,7 +299,7 @@ const ctx = {
 	slots: {
 		inject(name, fn) { fn(); },
 		register(options, component) {
-			registeredSlots.push({ name: options.name, id: options.id, options, component });
+			registeredSlots.push({ name: options.name, id: options.id, order: options.order, options, component });
 			return () => {};
 		}
 	}
@@ -322,8 +322,8 @@ assert(localeNamespaces.some((x) => x.ns === "custom-skin"), "locale registered"
 
 // A dedicated settings section + its own child item slot (no longer in General).
 const sectionSlot = registeredSlots.find((s) => s.name === "settings.section");
-const itemSlot = registeredSlots.find((s) => s.name === "settings.customSkin.item");
-assert(registeredSlots.length === 2, "exactly two slots registered, got " + registeredSlots.length);
+const itemSlot = registeredSlots.find((s) => s.name === "settings.customSkin.item" && s.id === "custom-skin");
+assert(registeredSlots.length === 3, "exactly three slots registered, got " + registeredSlots.length);
 assert(sectionSlot !== undefined, "settings.section registered");
 assert(sectionSlot.id === "custom-skin", "section id");
 assert(typeof sectionSlot.options.label === "function", "section label is a lazy translator");
@@ -332,6 +332,17 @@ assert(sectionSlot.options.children["settings.customSkin.item"].kind === "list",
 assert(itemSlot !== undefined, "settings.customSkin.item registered");
 assert(itemSlot.id === "custom-skin", "item id");
 assert(!registeredSlots.some((s) => s.name === "settings.general.item"), "General row must be gone");
+
+// The preset manager is a second occupant of the same list slot, ordered after
+// the skin controls so it renders below them, and it receives the same scope.
+const presetSlot = registeredSlots.find((s) => s.name === "settings.customSkin.item" && s.id === "custom-skin-presets");
+assert(presetSlot !== undefined, "preset manager registered");
+assert(presetSlot.order > itemSlot.order, "preset manager renders after the skin controls");
+const presetInject = presetSlot.options.inject();
+assert(presetInject.scope === itemSlot.options.inject().scope, "preset manager shares the skin store");
+assert(typeof presetInject.t === "function", "preset manager receives the translator");
+const presetTree = presetSlot.component({ scope: presetInject.scope, t: presetInject.t });
+assert(JSON.stringify(presetTree).includes("cs-presets"), "preset manager renders its container");
 
 // The section component projects its child slot.
 const renderedSlots = [];
@@ -493,6 +504,72 @@ assert(darkReset[1].includes("--dsw-alias-bg-layer-2:var(--dsw-static-neutral-bl
 assert(!lightReset[1].includes("--cs-"), "panel reset must not reference skin variables");
 assert(!darkReset[1].includes("--cs-"), "panel reset must not reference skin variables");
 
+// --- skin presets: capture the live skin and write a slot back ----------------
+// A fresh, deterministic skin state: inline GIF background + distinct values.
+scope.setImage("data:image/gif;base64,R0lGODlhAQABAAAAACw=", "file");
+scope.setEnabled(true);
+scope.setContrast(130);
+scope.setBrightness(90);
+scope.setBlur(7);
+scope.setWash(35);
+scope.setSurface(80);
+scope.setSidebar(25);
+scope.setAutoTheme(false);
+scope.setSidebarColor("#112233");
+scope.setSidebarColorAlpha(55);
+await settle();
+
+const { capturePreset, applyPreset } = exports_.__test;
+// Capture splits an inline data URL into media and keeps everything else as
+// plain strings, with the transient tone read-out excluded.
+const captured = capturePreset(scope);
+assert(captured.media && captured.media.mime === "image/gif", "inline background captured as media");
+assert(captured.media.base64 === "R0lGODlhAQABAAAAACw=", "media base64 excludes the data: prefix");
+assert(!("image" in captured.prefs) && !("kind" in captured.prefs), "media keys not duplicated into prefs");
+assert(!("detectedTone" in captured.prefs), "transient tone read-out is not a preference");
+assert(captured.prefs.contrast === "130" && captured.prefs.blur === "7" && captured.prefs.wash === "35", "filters captured");
+assert(captured.prefs.sidebarColor === "#112233" && captured.prefs.sidebarColorAlpha === "55", "sidebar color captured");
+assert(captured.prefs.autoTheme === "0", "booleans captured in their persisted form");
+
+// An https:// background is kept verbatim instead of being uploaded as media.
+scope.setImage("https://example.test/bg.mp4", "video");
+await settle();
+const urlCaptured = capturePreset(scope);
+assert(urlCaptured.media === null, "remote background needs no media upload");
+assert(urlCaptured.prefs.image === "https://example.test/bg.mp4" && urlCaptured.prefs.kind === "video", "remote background kept verbatim");
+
+// Apply a slot with media: every scalar is restored through the store (so
+// clamping still applies) and the background points at the host media route.
+applyPreset(scope, {
+	slot: 3,
+	prefs: { contrast: "150", brightness: "120", blur: "12", wash: "70", surface: "90", sidebar: "60", autoTheme: "1", enabled: "1", sidebarColor: "#445566", sidebarColorAlpha: "40", unknownKey: "x", image: "ignored", kind: "ignored" },
+	media: { mime: "video/mp4" }
+});
+await settle();
+let snap = scope.getSnapshot();
+assert(snap.contrast === 150 && snap.brightness === 120 && snap.blur === 12, "filters restored");
+assert(snap.wash === 70 && snap.surface === 90 && snap.sidebar === 60, "veil/surface/sidebar restored");
+assert(snap.autoTheme === true, "autoTheme restored from \"1\"");
+assert(snap.sidebarColor === "#445566" && snap.sidebarColorAlpha === 40, "sidebar color restored");
+assert(snap.image === "dsh-custom-skin/preset-media/3" && snap.kind === "video", "background points at the host media route, got " + snap.image + " / " + snap.kind);
+
+// Clamping still applies on the way in (no out-of-range value can leak).
+applyPreset(scope, { slot: 1, prefs: { contrast: "9999", blur: "-50" } });
+await settle();
+snap = scope.getSnapshot();
+assert(snap.contrast === 200 && snap.blur === 0, "restored values are clamped");
+
+// Apply a slot without media and without an image: the background is cleared.
+applyPreset(scope, { slot: 1, prefs: { contrast: "100" } });
+await settle();
+assert(scope.getSnapshot().image === null, "media-less preset clears the background");
+
+// Apply a slot whose background was a remote URL: it is restored verbatim.
+applyPreset(scope, { slot: 2, prefs: { image: "https://example.test/pic.jpg", kind: "url" } });
+await settle();
+snap = scope.getSnapshot();
+assert(snap.image === "https://example.test/pic.jpg" && snap.kind === "url", "remote background restored verbatim");
+
 // --- render the row component (called directly; hooks are stubbed) -----------
 // No custom color so the "follows theme" fallback text is rendered.
 scope.setSidebarColor(null);
@@ -546,15 +623,21 @@ assert(localStorage_._map.get("dsh-custom-skin:contrast") === "140", "empty flus
 document_.body._attrWrites = 0;
 const origSetAttribute = document_.body.setAttribute.bind(document_.body);
 document_.body.setAttribute = function (k, v) { if (k === "data-cs-skin") document_.body._attrWrites++; return origSetAttribute(k, v); };
+// Whatever value is currently applied must survive the burst untouched until
+// the scheduled frame runs (the exact value depends on the tests above).
+const washBeforeBurst = document_.body.style.props.get("--cs-wash");
 scope.setWash(20); scope.setWash(30); scope.setWash(40); scope.setWash(50);
 // Nothing has been applied yet: the frame has not run.
-assert(document_.body.style.props.get("--cs-wash").includes("0.55"), "burst is not applied synchronously");
+assert(document_.body.style.props.get("--cs-wash") === washBeforeBurst, "burst is not applied synchronously");
 await settle();
 assert(document_.body.style.props.get("--cs-wash").includes("0.5"), "burst lands the latest value, got " + document_.body.style.props.get("--cs-wash"));
 assert(document_.body._attrWrites <= 1, "burst coalesced into a single apply, got " + document_.body._attrWrites);
 document_.body.setAttribute = origSetAttribute;
 
 // --- persistence round-trip --------------------------------------------------
+// The preset tests above replaced the background; set a known one again.
+scope.setImage("data:image/png;base64,CCCC", "file");
+scope.setContrast(140);
 assert(localStorage_._map.get("dsh-custom-skin:image") === "data:image/png;base64,CCCC", "image persisted");
 assert(localStorage_._map.get("dsh-custom-skin:contrast") === "140", "contrast persisted");
 

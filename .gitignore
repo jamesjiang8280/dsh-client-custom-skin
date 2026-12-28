@@ -1,3 +1,5 @@
 node_modules/
 .DS_Store
 *.log
+# Saved skin presets (user background media, never committed)
+Preset/
