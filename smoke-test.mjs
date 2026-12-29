@@ -339,6 +339,7 @@ const { React, jsxRuntime } = createStubReact();
 const requireStub = (id) => {
 	if (id === "react") return React;
 	if (id === "react/jsx-runtime") return jsxRuntime;
+	if (id === "@deepseek-ai/dsh-client-ui-primitives/client") return { Tooltip: "Tooltip" };
 	throw new Error("unexpected require(" + JSON.stringify(id) + ")");
 };
 const exports_ = registry.factory(requireStub);
@@ -445,6 +446,10 @@ const quickTree = quickSlot.component({ scope: quickInject.scope, t: quickInject
 const quickJson = JSON.stringify(quickTree);
 assert(quickJson.includes("cs-quick") && quickJson.includes("cs-quick__btn"), "header shortcuts render");
 assert(quickTree.props.children.length === 4, "header shortcuts always render four buttons");
+const quickButtonLabels = quickTree.props.children.map((tip) => tip.props.children.props.children);
+assert(quickButtonLabels.join(",") === "1,2,3,4", "shortcuts show the slot numbers, got " + quickButtonLabels.join(","));
+assert(quickTree.props.children.every((tip) => tip.props.children.props.disabled === true), "empty slots are disabled");
+assert(quickTree.props.children.every((tip) => typeof tip.props.label === "string" && tip.props.label.length > 0), "each shortcut has a hover label");
 
 // The section component projects its child slot.
 const renderedSlots = [];
