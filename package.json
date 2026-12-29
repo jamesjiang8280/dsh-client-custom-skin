@@ -1,6 +1,6 @@
 {
   "name": "@jamesjiang8280/dsh-client-custom-skin",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "自定义皮肤：为 DSH Web 设置自定义背景（图片/GIF/MP4），并调节对比度/亮度/模糊/可读性遮罩；支持 4 槽位皮肤预设的保存与应用。",
   "type": "module",
   "main": "./src/index.js",
@@ -25,7 +25,8 @@
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-theme",
         "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-settings-general"
+        "@deepseek-ai/dsh-client-ui-settings-general",
+        "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
   },

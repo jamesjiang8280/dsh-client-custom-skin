@@ -31,12 +31,61 @@ const PRESET_MIME_EXT = {
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/svg+xml': 'svg',
+  'image/avif': 'avif',
+  'image/bmp': 'bmp',
   'video/mp4': 'mp4',
 }
 const PRESET_EXT_MIME = Object.fromEntries(
   Object.entries(PRESET_MIME_EXT).map(([mime, ext]) => [ext, mime]),
 )
+/** Largest remote background copied into a preset. */
+const BACKGROUND_FETCH_CAP = 64 * 1024 * 1024
+/** How long a preset's background download may take. */
+const BACKGROUND_FETCH_TIMEOUT_MS = 30000
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+
+function normalizeMime(value) {
+  const mime = String(value || '').split(';')[0].trim().toLowerCase()
+  return mime === 'image/jpg' || mime === 'image/pjpeg' ? 'image/jpeg' : mime
+}
+
+/**
+ * Download one URL background so a preset owns its media file rather than
+ * pointing at the original location. Relative paths must already be resolved
+ * by the browser; only http(s) URLs are accepted.
+ */
+async function fetchBackgroundMedia(sourceUrl) {
+  let parsed
+  try {
+    parsed = new URL(sourceUrl)
+  } catch {
+    throw new Error('invalid background URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('background URL must be http(s)')
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), BACKGROUND_FETCH_TIMEOUT_MS)
+  try {
+    const response = await fetch(parsed, { redirect: 'follow', signal: controller.signal })
+    if (!response.ok) throw new Error(`background fetch failed: ${response.status}`)
+    const declared = Number(response.headers.get('content-length') || 0)
+    if (declared > BACKGROUND_FETCH_CAP) throw new Error('background media too large')
+    const bytes = Buffer.from(await response.arrayBuffer())
+    if (bytes.length === 0) throw new Error('empty media payload')
+    if (bytes.length > BACKGROUND_FETCH_CAP) throw new Error('background media too large')
+    let mime = normalizeMime(response.headers.get('content-type'))
+    if (!PRESET_MIME_EXT[mime]) {
+      const ext = parsed.pathname.split('.').pop().toLowerCase()
+      mime = PRESET_EXT_MIME[ext] || mime
+    }
+    if (!PRESET_MIME_EXT[mime]) throw new Error(`unsupported media type: ${mime || 'unknown'}`)
+    return { mime, base64: bytes.toString('base64') }
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 /**
  * Read one JSON request body with a hard byte cap.
@@ -101,9 +150,14 @@ export async function listPresets() {
  * @param label - user-facing name, truncated to LABEL_CAP chars.
  * @param prefs - string-valued skin preferences (image/kind already stripped).
  * @param media - {mime, base64} when the background was inline media.
+ * @param backgroundUrl - http(s) URL of a background to download into the slot.
  */
-export async function savePreset(slot, label, prefs, media) {
+export async function savePreset(slot, label, prefs, media, backgroundUrl) {
   await ensurePresetDir()
+  let effectiveMedia = media
+  if (!effectiveMedia && typeof backgroundUrl === 'string' && backgroundUrl.trim() !== '') {
+    effectiveMedia = await fetchBackgroundMedia(backgroundUrl.trim())
+  }
   const cleanPrefs = {}
   for (const [key, value] of Object.entries(prefs && typeof prefs === 'object' ? prefs : {})) {
     if (typeof key === 'string' && key !== '' && typeof value === 'string' && value.length <= PREF_VALUE_CAP) {
@@ -112,10 +166,11 @@ export async function savePreset(slot, label, prefs, media) {
   }
 
   let mediaInfo = null
-  if (media && typeof media === 'object' && typeof media.mime === 'string' && typeof media.base64 === 'string') {
-    const ext = PRESET_MIME_EXT[media.mime]
-    if (!ext) throw new Error(`unsupported media type: ${media.mime}`)
-    const bytes = Buffer.from(media.base64, 'base64')
+  if (effectiveMedia && typeof effectiveMedia === 'object' && typeof effectiveMedia.mime === 'string' && typeof effectiveMedia.base64 === 'string') {
+    const mime = normalizeMime(effectiveMedia.mime)
+    const ext = PRESET_MIME_EXT[mime]
+    if (!ext) throw new Error(`unsupported media type: ${effectiveMedia.mime}`)
+    const bytes = Buffer.from(effectiveMedia.base64, 'base64')
     if (bytes.length === 0) throw new Error('empty media payload')
     const file = `preset-${slot}.${ext}`
     await writeFile(join(PRESET_DIR, file), bytes)
@@ -130,7 +185,7 @@ export async function savePreset(slot, label, prefs, media) {
     } catch {
       // best-effort cleanup
     }
-    mediaInfo = { file, mime: media.mime }
+    mediaInfo = { file, mime }
   } else {
     // No media in this snapshot: a stale media file from an earlier save of
     // the same slot must not be served for the new, media-less preset.
@@ -144,6 +199,13 @@ export async function savePreset(slot, label, prefs, media) {
     } catch {
       // best-effort cleanup
     }
+  }
+
+  // A slot with its own media must not also carry the old URL; otherwise the
+  // original location would keep overriding the preset's file.
+  if (mediaInfo) {
+    delete cleanPrefs.image
+    delete cleanPrefs.kind
   }
 
   const record = {
@@ -233,7 +295,7 @@ export function apply(ctx) {
             if (slot === null) {
               return sendJson(response, 400, { ok: false, message: `slot must be 1..${PRESET_SLOTS}` })
             }
-            await savePreset(slot, body.label, body.prefs, body.media)
+            await savePreset(slot, body.label, body.prefs, body.media, body.backgroundUrl)
             sendJson(response, 200, { ok: true, slot })
           } catch (err) {
             sendJson(response, 400, { ok: false, message: String(err?.message ?? err) })

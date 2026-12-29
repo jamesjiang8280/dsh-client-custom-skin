@@ -269,7 +269,8 @@ const window_ = {
 	removeEventListener() {},
 	alert(msg) { (window_.alerts ??= []).push(msg); },
 	innerWidth: 1440,
-	innerHeight: 900
+	innerHeight: 900,
+	location: { href: "http://127.0.0.1:3080/", origin: "http://127.0.0.1:3080" }
 };
 
 globalThis.window = window_;
@@ -414,7 +415,7 @@ assert(localeNamespaces.some((x) => x.ns === "custom-skin"), "locale registered"
 // A dedicated settings section + its own child item slot (no longer in General).
 const sectionSlot = registeredSlots.find((s) => s.name === "settings.section");
 const itemSlot = registeredSlots.find((s) => s.name === "settings.customSkin.item" && s.id === "custom-skin");
-assert(registeredSlots.length === 3, "exactly three slots registered, got " + registeredSlots.length);
+assert(registeredSlots.length === 4, "exactly four slots registered, got " + registeredSlots.length);
 assert(sectionSlot !== undefined, "settings.section registered");
 assert(sectionSlot.id === "custom-skin", "section id");
 assert(typeof sectionSlot.options.label === "function", "section label is a lazy translator");
@@ -434,6 +435,16 @@ assert(presetInject.scope === itemSlot.options.inject().scope, "preset manager s
 assert(typeof presetInject.t === "function", "preset manager receives the translator");
 const presetTree = presetSlot.component({ scope: presetInject.scope, t: presetInject.t });
 assert(JSON.stringify(presetTree).includes("cs-presets"), "preset manager renders its container");
+
+// Four preset shortcut buttons live in the conversation header utilities.
+const quickSlot = registeredSlots.find((s) => s.name === "conversation.session.header.utilities" && s.id === "custom-skin-presets");
+assert(quickSlot !== undefined, "header preset shortcuts registered");
+const quickInject = quickSlot.options.inject();
+assert(quickInject.scope === itemSlot.options.inject().scope, "header shortcuts share the skin store");
+const quickTree = quickSlot.component({ scope: quickInject.scope, t: quickInject.t });
+const quickJson = JSON.stringify(quickTree);
+assert(quickJson.includes("cs-quick") && quickJson.includes("cs-quick__btn"), "header shortcuts render");
+assert(quickTree.props.children.length === 4, "header shortcuts always render four buttons");
 
 // The section component projects its child slot.
 const renderedSlots = [];
@@ -610,7 +621,7 @@ scope.setSidebarColor("#112233");
 scope.setSidebarColorAlpha(55);
 await settle();
 
-const { capturePreset, applyPreset } = exports_.__test;
+const { capturePreset, applyPreset, materializePresetBackground } = exports_.__test;
 // Capture splits an inline data URL into media and keeps everything else as
 // plain strings, with the transient tone read-out excluded.
 const captured = capturePreset(scope);
@@ -622,12 +633,45 @@ assert(captured.prefs.contrast === "130" && captured.prefs.blur === "7" && captu
 assert(captured.prefs.sidebarColor === "#112233" && captured.prefs.sidebarColorAlpha === "55", "sidebar color captured");
 assert(captured.prefs.autoTheme === "0", "booleans captured in their persisted form");
 
-// An https:// background is kept verbatim instead of being uploaded as media.
+// An https:// background is not stored as a URL in the preset; it is handed off
+// to be downloaded into the slot's own media file.
 scope.setImage("https://example.test/bg.mp4", "video");
 await settle();
 const urlCaptured = capturePreset(scope);
-assert(urlCaptured.media === null, "remote background needs no media upload");
-assert(urlCaptured.prefs.image === "https://example.test/bg.mp4" && urlCaptured.prefs.kind === "video", "remote background kept verbatim");
+assert(urlCaptured.media === null, "remote background is not inline media");
+assert(urlCaptured.backgroundUrl === "https://example.test/bg.mp4", "remote background resolves to a URL to copy");
+assert(!("image" in urlCaptured.prefs) && !("kind" in urlCaptured.prefs), "remote background is not duplicated in prefs");
+
+// Same-origin URLs are fetched in the browser (they may need the session
+// cookie); cross-origin URLs are left for the host to fetch.
+const realFetch = globalThis.fetch;
+const fetchCalls = [];
+globalThis.fetch = function (url, options) {
+	fetchCalls.push({ url, credentials: options && options.credentials });
+	return Promise.resolve({
+		ok: true,
+		status: 200,
+		headers: { get(name) { return name.toLowerCase() === "content-type" ? "image/png" : null; } },
+		blob() { return Promise.resolve(new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" })); }
+	});
+};
+const sameOriginMedia = await materializePresetBackground({
+	prefs: { contrast: "100" },
+	media: null,
+	backgroundUrl: "http://127.0.0.1:3080/dsh-custom-skin/preset-media/2"
+});
+assert(fetchCalls.length === 1, "same-origin background is fetched once");
+assert(fetchCalls[0].credentials === "same-origin", "same-origin fetch carries the session cookie");
+assert(sameOriginMedia.media && sameOriginMedia.media.base64 === "AAAA", "same-origin background becomes preset media");
+assert(sameOriginMedia.backgroundUrl === null, "materialized background drops the URL");
+const crossOriginMedia = await materializePresetBackground({
+	prefs: { contrast: "100" },
+	media: null,
+	backgroundUrl: "https://example.test/bg.mp4"
+});
+assert(fetchCalls.length === 1, "cross-origin background is left for the host");
+assert(crossOriginMedia.backgroundUrl === "https://example.test/bg.mp4", "cross-origin background keeps its URL for host fetch");
+globalThis.fetch = realFetch;
 
 // Apply a slot with media: every scalar is restored through the store (so
 // clamping still applies) and the background points at the host media route.
