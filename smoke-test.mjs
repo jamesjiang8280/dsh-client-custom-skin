@@ -416,7 +416,7 @@ assert(localeNamespaces.some((x) => x.ns === "custom-skin"), "locale registered"
 // A dedicated settings section + its own child item slot (no longer in General).
 const sectionSlot = registeredSlots.find((s) => s.name === "settings.section");
 const itemSlot = registeredSlots.find((s) => s.name === "settings.customSkin.item" && s.id === "custom-skin");
-assert(registeredSlots.length === 4, "exactly four slots registered, got " + registeredSlots.length);
+assert(registeredSlots.length === 5, "exactly five slots registered, got " + registeredSlots.length);
 assert(sectionSlot !== undefined, "settings.section registered");
 assert(sectionSlot.id === "custom-skin", "section id");
 assert(typeof sectionSlot.options.label === "function", "section label is a lazy translator");
@@ -450,6 +450,16 @@ const quickButtonLabels = quickTree.props.children.map((tip) => tip.props.childr
 assert(quickButtonLabels.join(",") === "1,2,3,4", "shortcuts show the slot numbers, got " + quickButtonLabels.join(","));
 assert(quickTree.props.children.every((tip) => tip.props.children.props.disabled === true), "empty slots are disabled");
 assert(quickTree.props.children.every((tip) => typeof tip.props.label === "string" && tip.props.label.length > 0), "each shortcut has a hover label");
+
+// The leading header slot is always mounted (including the blank/new-session
+// header), so it carries a second copy pinned to the same corner; CSS hides it
+// once the session-header utilities copy is rendered.
+const leadingSlot = registeredSlots.find((s) => s.name === "conversation.header.leading");
+assert(leadingSlot !== undefined, "leading header shortcut copy registered");
+const leadingInject = leadingSlot.options.inject();
+assert(leadingInject.scope === itemSlot.options.inject().scope, "leading shortcuts share the skin store");
+const leadingTree = leadingSlot.component({ scope: leadingInject.scope, t: leadingInject.t });
+assert(leadingTree.props.children.length === 4, "leading shortcuts render four buttons");
 
 // The section component projects its child slot.
 const renderedSlots = [];
